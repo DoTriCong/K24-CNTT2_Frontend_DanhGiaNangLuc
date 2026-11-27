@@ -1,58 +1,105 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import api from '../api/axiosClient.js';
 import ProductTable from '../components/ProductTable.jsx';
 import ConfirmDialog from '../components/ConfirmDialog.jsx';
+import Pagination from '../components/Pagination.jsx';
+import useProductSearch from '../hooks/useProductSearch.js';
 import { useToast } from '../context/ToastContext.jsx';
 import { getErrorMessage } from '../utils/apiError.js';
 
-const PARAMS = { page: 1, limit: 10 };
+const PAGE_SIZE = 10;
+const DEBOUNCE_MS = 400;
+
+// Đọc trang từ URL: số nguyên >= 1, còn lại (abc, -3, 2.5, rỗng) coi là trang 1.
+function parsePage(raw) {
+  const n = Number(raw);
+  return raw !== null && Number.isInteger(n) && n >= 1 ? n : 1;
+}
 
 export default function ProductListPage() {
   const navigate = useNavigate();
   const { showToast } = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const [products, setProducts] = useState([]);
+  // ----- Tham số lấy từ URL (nguồn dữ liệu duy nhất, Mục 4.3.3) -----
+  const urlQ = (searchParams.get('q') || '').trim();
+  const category = searchParams.get('category') || '';
+  const rawStatus = searchParams.get('status') || '';
+  const status = rawStatus === 'active' || rawStatus === 'inactive' ? rawStatus : '';
+  const rawPage = searchParams.get('page');
+  const page = parsePage(rawPage);
+
+  const { data, total, loading, error, reload, refresh, removeItem } = useProductSearch({
+    q: urlQ,
+    category,
+    status,
+    page,
+    limit: PAGE_SIZE,
+  });
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
+  // Ghi thay đổi lên URL. Mỗi lần đổi là một mục lịch sử để Back/Forward hoạt động.
+  const updateParams = useCallback(
+    (changes, { replace = false } = {}) => {
+      setSearchParams(
+        (prev) => {
+          const merged = new Map(prev.entries());
+          Object.entries(changes).forEach(([k, v]) => {
+            if (v === '' || v == null || (k === 'page' && Number(v) === 1)) merged.delete(k);
+            else merged.set(k, String(v));
+          });
+          // Thứ tự cố định trên URL: q, category, status, page
+          const next = new URLSearchParams();
+          ['q', 'category', 'status', 'page'].forEach((k) => {
+            if (merged.has(k)) next.set(k, merged.get(k));
+          });
+          return next;
+        },
+        { replace },
+      );
+    },
+    [setSearchParams],
+  );
+
+  // ----- Ô tìm kiếm: chờ người dùng ngừng gõ 400 ms mới ghi lên URL (và gọi API) -----
+  const [searchText, setSearchText] = useState(urlQ);
+  const lastWrittenQ = useRef(urlQ);
+
+  useEffect(() => {
+    const trimmed = searchText.trim();
+    if (trimmed === urlQ) return undefined;
+    const timer = setTimeout(() => {
+      lastWrittenQ.current = trimmed;
+      updateParams({ q: trimmed, page: 1 }); // đổi từ khoá thì về trang 1
+    }, DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+    // chỉ chạy lại khi người dùng gõ
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchText]);
+
+  // URL đổi từ bên ngoài (Back/Forward, mở link): cập nhật lại ô tìm kiếm cho khớp.
+  useEffect(() => {
+    if (urlQ === lastWrittenQ.current) return;
+    lastWrittenQ.current = urlQ;
+    setSearchText(urlQ);
+  }, [urlQ]);
+
+  // ----- Chuẩn hoá URL sai: page=-3, page=abc, status=xyz, page vượt quá số trang -----
+  useEffect(() => {
+    if (rawPage !== null && rawPage !== String(page)) updateParams({ page }, { replace: true });
+  }, [rawPage, page, updateParams]);
+
+  useEffect(() => {
+    if (rawStatus !== status) updateParams({ status }, { replace: true });
+  }, [rawStatus, status, updateParams]);
+
+  useEffect(() => {
+    if (!loading && !error && page > totalPages) updateParams({ page: totalPages }, { replace: true });
+  }, [loading, error, page, totalPages, updateParams]);
+
+  // ----- Danh mục cho ô lọc (đồng thời dùng để hiện tên danh mục trong bảng) -----
   const [categories, setCategories] = useState([]);
-  const [status, setStatus] = useState('loading'); // loading | error | success
-  const [errorMessage, setErrorMessage] = useState('');
-  const [reloadKey, setReloadKey] = useState(0);
-
-  const [toDelete, setToDelete] = useState(null);
-  const [deleting, setDeleting] = useState(false);
-  const deletingRef = useRef(false);
-  const refillRef = useRef(0);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  // Tải danh sách (4.2.1). Chạy lại khi bấm "Thử lại".
-  useEffect(() => {
-    let cancelled = false;
-    setStatus('loading');
-    api
-      .get('/products', { params: PARAMS })
-      .then((res) => {
-        if (cancelled) return;
-        setProducts(res.data.data);
-        setStatus('success');
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setErrorMessage(getErrorMessage(err));
-        setStatus('error');
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [reloadKey]);
-
-  // Danh mục chỉ để hiển thị tên; lỗi thì dùng tên mặc định.
   useEffect(() => {
     let cancelled = false;
     api
@@ -66,6 +113,11 @@ export default function ProductListPage() {
     };
   }, []);
 
+  // ----- Xoá sản phẩm (4.2.5) -----
+  const [toDelete, setToDelete] = useState(null);
+  const [deleting, setDeleting] = useState(false);
+  const deletingRef = useRef(false);
+
   const handleConfirmDelete = async () => {
     if (!toDelete || deletingRef.current) return;
     deletingRef.current = true;
@@ -73,9 +125,13 @@ export default function ProductListPage() {
     const target = toDelete;
     try {
       await api.delete(`/products/${target.id}`);
-      setProducts((prev) => prev.filter((p) => p.id !== target.id));
       showToast('Đã xoá sản phẩm');
-      refill();
+      if (data.length === 1 && page > 1) {
+        updateParams({ page: page - 1 }); // xoá dòng cuối của trang: lùi về trang trước
+      } else {
+        removeItem(target.id);
+        refresh(); // lấy lại trang hiện tại để đủ 10 dòng
+      }
     } catch (err) {
       showToast(getErrorMessage(err), 'error');
     } finally {
@@ -85,18 +141,9 @@ export default function ProductListPage() {
     }
   };
 
-  // Sau khi xoá, lấy lại trang 1 (không hiện loading) để danh sách đủ 10 dòng.
-  const refill = () => {
-    const mine = ++refillRef.current;
-    api
-      .get('/products', { params: PARAMS })
-      .then((res) => {
-        if (mountedRef.current && refillRef.current === mine) setProducts(res.data.data);
-      })
-      .catch(() => {});
-  };
-
   const handleCancelDelete = useCallback(() => setToDelete(null), []);
+
+  const showPagination = !error && total > 0;
 
   return (
     <>
@@ -112,34 +159,76 @@ export default function ProductListPage() {
         </button>
       </div>
 
-      {status === 'loading' && (
+      <div className="filter-bar">
+        <input
+          type="search"
+          className="filter-input"
+          data-testid="search-input"
+          aria-label="Tìm theo tên hoặc SKU"
+          placeholder="Tìm theo tên hoặc SKU"
+          value={searchText}
+          onChange={(e) => setSearchText(e.target.value)}
+        />
+        <select
+          className="filter-select"
+          data-testid="category-filter"
+          aria-label="Lọc theo danh mục"
+          value={category}
+          onChange={(e) => updateParams({ category: e.target.value, page: 1 })}
+        >
+          <option value="">Tất cả danh mục</option>
+          {/* Mở thẳng URL khi danh mục chưa tải xong: vẫn hiện giá trị đang lọc */}
+          {category && !categories.some((c) => c.id === category) && (
+            <option value={category}>{category}</option>
+          )}
+          {categories.map((c) => (
+            <option key={c.id} value={c.id}>{c.name}</option>
+          ))}
+        </select>
+        <select
+          className="filter-select"
+          data-testid="status-filter"
+          aria-label="Lọc theo trạng thái"
+          value={status}
+          onChange={(e) => updateParams({ status: e.target.value, page: 1 })}
+        >
+          <option value="">Tất cả trạng thái</option>
+          <option value="active">Đang bán</option>
+          <option value="inactive">Ngừng bán</option>
+        </select>
+      </div>
+
+      {loading && (
         <div className="state-box" role="status" data-testid="loading">
           <span className="spinner" aria-hidden="true" /> Đang tải sản phẩm...
         </div>
       )}
 
-      {status === 'error' && (
+      {!loading && error && (
         <div className="state-box state-error" role="alert">
-          <p data-testid="error-message">{errorMessage}</p>
-          <button
-            type="button"
-            className="btn btn-primary"
-            data-testid="retry-button"
-            onClick={() => setReloadKey((k) => k + 1)}
-          >
+          <p data-testid="error-message">{error}</p>
+          <button type="button" className="btn btn-primary" data-testid="retry-button" onClick={reload}>
             Thử lại
           </button>
         </div>
       )}
 
-      {status === 'success' && products.length === 0 && (
+      {!loading && !error && data.length === 0 && (
         <div className="state-box" data-testid="empty-state">
-          Chưa có sản phẩm nào.
+          Không có sản phẩm nào.
         </div>
       )}
 
-      {status === 'success' && products.length > 0 && (
-        <ProductTable products={products} categories={categories} onDelete={setToDelete} />
+      {!loading && !error && data.length > 0 && (
+        <ProductTable products={data} categories={categories} onDelete={setToDelete} />
+      )}
+
+      {showPagination && (
+        <Pagination
+          page={Math.min(page, totalPages)}
+          totalPages={totalPages}
+          onChange={(p) => updateParams({ page: p })}
+        />
       )}
 
       {toDelete && (

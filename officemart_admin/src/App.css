@@ -446,3 +446,50 @@ select:focus-visible {
     right: 12px;
   }
 }
+
+/* ---------- Tìm kiếm, lọc, phân trang (Mục 4.3) ---------- */
+.filter-bar {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.filter-input,
+.filter-select {
+  font: inherit;
+  padding: 9px 12px;
+  border: 1px solid #d1d5db;
+  border-radius: 6px;
+  background: var(--white);
+  min-width: 0;
+}
+
+.filter-input {
+  flex: 1;
+}
+
+.pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-top: 18px;
+}
+
+.page-current {
+  min-width: 64px;
+  text-align: center;
+  font-weight: 600;
+  color: var(--title);
+}
+
+@media (max-width: 640px) {
+  .filter-bar {
+    flex-direction: column;
+  }
+
+  .filter-input,
+  .filter-select {
+    width: 100%;
+  }
+}
